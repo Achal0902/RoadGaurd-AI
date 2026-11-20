@@ -1,5 +1,5 @@
 # ═══════════════════════════════════════════════════════════════════════════
-#   Pothole Prahari: Smart Sight for Smoother Ride
+#   RoadGuard AI: Smart Sight for Smoother Ride
 #   app/app.py  |  Run: streamlit run app/app.py
 #
 #   SINGLE SOURCE OF TRUTH:
@@ -21,7 +21,8 @@ import sys
 import base64
 import tempfile
 import time
-from datetime import datetime
+from datetime import date, datetime
+from uuid import uuid4
 
 import cv2
 import numpy as np
@@ -35,14 +36,27 @@ for _p in (_APP_DIR, _ROOT_DIR):
         sys.path.insert(0, _p)
 
 # ── Import the ONE decision engine ────────────────────────────────────────────
-from detection import (                           # noqa: E402
+from app.detection import (                       # noqa: E402
     Detection, DetectionSummary, RoadAnalysis,
     classify_severity, run_analysis,
+)
+from database.connection import initialize_database
+from database.repository import (
+    finalize_session,
+    insert_detection,
+    list_gps_detections,
+    start_session,
+)
+from services.detector import DetectorError, get_detector
+from services.events import PotholeEvent, should_record_detection, utc_now
+from services.gps import GpsLocation, render_gps_capture
+from services.pothole_map import (
+    SEVERITIES, build_map, filter_detections, record_date, render_map, severity_statistics,
 )
 
 # ── PAGE CONFIG ───────────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="Pothole Prahari | AI Detection",
+    page_title="RoadGuard AI | AI Detection",
     page_icon="🚧",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -52,19 +66,19 @@ st.set_page_config(
 @st.cache_resource(show_spinner=False)
 def load_model():
     try:
-        from ultralytics import YOLO
-        for candidate in (
-            os.path.join(_ROOT_DIR, "best.pt"),
-            os.path.join(_APP_DIR,  "best.pt"),
-            "best.pt",
-        ):
-            if os.path.exists(candidate):
-                return YOLO(candidate)
-    except Exception:
-        pass
+        return get_detector().model
+    except DetectorError as exc:
+        st.session_state["model_error"] = str(exc)
     return None
 
 model = load_model()
+initialize_database()
+
+
+def predict_frame(frame, confidence: float):
+    """Run shared YOLO inference for an image, video, or webcam frame."""
+    return get_detector().predict(frame, confidence)
+
 
 # ── SESSION STATE ──────────────────────────────────────────────────────────────
 _DEFAULTS = {
@@ -87,6 +101,15 @@ _DEFAULTS = {
     "vid_acc":              {"total": 0, "minor": 0, "moderate": 0, "severe": 0},
     "vid_frames_processed": 0,
     "vid_frames_potholes":  0,
+    "gps_location":         None,
+    "pothole_events":       [],
+    "gps_event_cooldown":   3.0,
+    "gps_event_iou":        0.5,
+    "last_img_event_key":   None,
+    "detection_session_id": str(uuid4()),
+    "active_image_session_id": None,
+    "active_video_session_id": None,
+    "active_webcam_session_id": None,
 }
 for _k, _v in _DEFAULTS.items():
     if _k not in st.session_state:
@@ -105,18 +128,77 @@ except Exception:
 
 def yolo_boxes_to_detections(boxes, frame_h: int, frame_w: int) -> list[Detection]:
     """Convert raw YOLO boxes to Detection objects. No severity / condition logic."""
-    detections = []
-    for box in boxes:
-        xyxy = box.xyxy[0].cpu().numpy()
-        conf = float(box.conf[0].cpu().numpy())
-        x1, y1, x2, y2 = map(float, xyxy)
-        detections.append(Detection(
-            bbox=(x1, y1, x2, y2),
-            confidence=conf,
-            frame_width=frame_w,
-            frame_height=frame_h,
-        ))
-    return detections
+    return get_detector().boxes_to_detections(boxes, frame_h, frame_w)
+
+
+def record_pothole_events(
+    detections: list[Detection],
+    source_type: str,
+    location: GpsLocation | None,
+    recent_events: list[dict],
+    *,
+    road_condition: str = "Unknown",
+    recommended_speed_kmh: int | None = None,
+    session_id: str | None = None,
+    frame_number: int | None = None,
+    original_filename: str | None = None,
+    video_timestamp_sec: float | None = None,
+    location_source: str | None = None,
+    original_image_reference: str | None = None,
+    annotated_image_reference: str | None = None,
+    annotated_video_reference: str | None = None,
+    throttle: bool = True,
+) -> list[dict]:
+    """Record session events without persisting or claiming unavailable GPS."""
+    now = time.monotonic()
+    recorded = []
+    for detection in detections:
+        if throttle and not should_record_detection(
+            detection.bbox,
+            recent_events,
+            now,
+            st.session_state.gps_event_cooldown,
+            st.session_state.gps_event_iou,
+        ):
+            continue
+        severity = classify_severity(detection)
+        x1, y1, x2, y2 = detection.bbox
+        event = PotholeEvent(
+            session_id=session_id or st.session_state.detection_session_id,
+            confidence=detection.confidence,
+            severity=severity,
+            timestamp=utc_now(),
+            gps_timestamp=location.timestamp if location else None,
+            source_type=source_type,
+            gps_accuracy_m=location.accuracy_m if location else None,
+            location_source=location_source or ("live GPS" if location else "unavailable"),
+            latitude=location.latitude if location else None,
+            longitude=location.longitude if location else None,
+            bbox=detection.bbox,
+            road_condition=road_condition,
+            risk_level={"Minor": "low", "Moderate": "medium", "Severe": "high"}[severity],
+            status="new",
+            object_class="pothole",
+            bbox_x1=x1,
+            bbox_y1=y1,
+            bbox_x2=x2,
+            bbox_y2=y2,
+            frame_number=frame_number,
+            image_width=detection.frame_width,
+            image_height=detection.frame_height,
+            original_filename=original_filename,
+            video_timestamp_sec=video_timestamp_sec,
+            recommended_speed_kmh=recommended_speed_kmh,
+            original_image_reference=original_image_reference,
+            annotated_image_reference=annotated_image_reference,
+            annotated_video_reference=annotated_video_reference,
+        ).as_dict()
+        event["_monotonic"] = now
+        recent_events.append(event)
+        persisted_event = {key: value for key, value in event.items() if key != "_monotonic"}
+        insert_detection(persisted_event)
+        recorded.append(event)
+    return recorded
 
 
 def accumulate_analysis(acc: dict) -> RoadAnalysis:
@@ -396,10 +478,10 @@ _IDLE = RoadAnalysis(
 st.markdown("""
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Exo+2:wght@700;800;900&family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap"
-      rel="stylesheet" media="print" onload="this.media='all'">
+      rel="stylesheet">
 """, unsafe_allow_html=True)
 
-_A = {"home": "", "demo": "", "about": ""}
+_A = {"home": "", "demo": "", "map": "", "about": ""}
 _A[page] = "pp-active"
 
 st.markdown(f"""
@@ -482,18 +564,6 @@ html,body,[data-testid="stAppViewContainer"],[data-testid="stAppViewContainer"]>
   padding:.9rem 1.4rem;color:#f87171;font-size:.86rem;text-align:center;margin-bottom:1.4rem}}
 
 /* ── About ── */
-.dev-card{{background:linear-gradient(145deg,#1c1c1e 0%,#222226 100%);border:1px solid #242424;
-  border-top:2px solid #e67e22;border-radius:16px;padding:2.5rem 2rem;max-width:640px;margin:0 auto 2rem;text-align:center;}}
-.dev-avatar{{width:80px;height:80px;background:linear-gradient(135deg,#e67e22,#f39c12);border-radius:50%;
-  display:flex;align-items:center;justify-content:center;font-size:2.2rem;margin:0 auto 1.2rem;}}
-.dev-name{{font-family:'Exo 2',sans-serif;font-size:1.5rem;font-weight:900;color:#e8e8e8;}}
-.dev-role{{font-size:.68rem;color:#e67e22;font-weight:700;letter-spacing:3px;text-transform:uppercase;margin:.3rem 0 .2rem}}
-.dev-college{{font-size:.82rem;color:#c8c8c8;margin-bottom:1.3rem}}
-.dev-links{{display:flex;justify-content:center;gap:.65rem;flex-wrap:wrap}}
-.dev-link{{display:inline-flex;align-items:center;gap:.3rem;background:#222226;border:1px solid #2a2a2a;
-  color:#c8c8c8!important;text-decoration:none!important;padding:.38rem 1rem;border-radius:7px;
-  font-size:.78rem;font-weight:500;transition:all .18s ease;}}
-.dev-link:hover{{border-color:#e67e22;color:#e67e22!important;}}
 .info-card{{background:#1e1e22;border:1px solid #1e1e1e;border-left:3px solid #e67e22;border-radius:12px;padding:1.5rem 1.7rem;margin-bottom:.9rem;}}
 .info-card h3{{font-family:'Exo 2',sans-serif;font-size:.95rem;font-weight:800;color:#e67e22;margin-bottom:.8rem;}}
 .info-card p,.info-card li{{font-size:.85rem;color:#c8c8c8;line-height:1.8}}
@@ -552,12 +622,13 @@ div[data-baseweb="select"]>div{{background-color:#222226!important;border-color:
 
 <nav class="pp-nav">
   <a href="?page=home" target="_self" class="pp-brand" style="text-decoration:none;">
-    <span class="pp-brand-main">🚧 Pothole Prahari</span>
+    <span class="pp-brand-main">🚧 RoadGuard AI</span>
     <span class="pp-brand-sub">Smart sight for smoother ride</span>
   </a>
   <div class="pp-links">
     <a href="?page=home"  target="_self" class="pp-link {_A['home']}">🏠 Home</a>
     <a href="?page=demo"  target="_self" class="pp-link {_A['demo']}">🎥 Live Demo</a>
+    <a href="?page=map"   target="_self" class="pp-link {_A['map']}">🗺️ GPS Map</a>
     <a href="?page=about" target="_self" class="pp-link {_A['about']}">👤 About</a>
   </div>
 </nav>
@@ -565,11 +636,12 @@ div[data-baseweb="select"]>div{{background-color:#222226!important;border-color:
 
 FOOTER_HTML = """
 <div style="margin-top:4rem;border-top:1px solid #1a1a1a;padding:2rem 1rem 1.8rem;text-align:center;background:#111;">
-  <div style="font-family:'Exo 2',sans-serif;font-size:1rem;font-weight:900;color:#e67e22;margin-bottom:.3rem;">🚧 Pothole Prahari</div>
+  <div style="font-family:'Exo 2',sans-serif;font-size:1rem;font-weight:900;color:#e67e22;margin-bottom:.3rem;">🚧 RoadGuard AI</div>
   <div style="font-size:.62rem;color:#888;letter-spacing:3px;text-transform:uppercase;margin-bottom:1.1rem;">Smart Sight for Smoother Ride</div>
   <div style="display:flex;justify-content:center;gap:1.6rem;margin-bottom:1.2rem;flex-wrap:wrap;">
     <a href="?page=home"  target="_self" style="color:#c8c8c8;text-decoration:none;font-size:.8rem;">Home</a>
     <a href="?page=demo"  target="_self" style="color:#c8c8c8;text-decoration:none;font-size:.8rem;">Live Demo</a>
+    <a href="?page=map"   target="_self" style="color:#c8c8c8;text-decoration:none;font-size:.8rem;">GPS Map</a>
     <a href="?page=about" target="_self" style="color:#c8c8c8;text-decoration:none;font-size:.8rem;">About</a>
   </div>
   <div style="font-size:.68rem;color:#888;letter-spacing:1.5px;text-transform:uppercase;">
@@ -587,7 +659,7 @@ if page == "home":
     <div class="hero">
       <div class="hero-logo-wrap">
         <span class="hero-logo-icon">🚧</span>
-        <span class="hero-logo-text">Pothole Prahari</span>
+        <span class="hero-logo-text">RoadGuard AI</span>
       </div>
       <div class="hero-tagline">Smart Sight for Smoother Ride</div>
       <div class="hero-subtitle">AI-Powered Pothole Detection &amp; Road Intelligence System</div>
@@ -656,6 +728,15 @@ elif page == "demo":
     with c2:
         confidence = st.slider("🎯  Confidence", 0.10, 1.00, 0.25, 0.05, format="%.2f")
 
+    gps_location = render_gps_capture()
+    if gps_location is not None:
+        st.session_state.gps_location = gps_location
+    gps_location = st.session_state.get("gps_location")
+    if gps_location is not None:
+        st.caption(
+            "Location is the camera/device position at capture time; it may not "
+            "be the exact position of a pothole visible ahead."
+        )
     st.markdown("<hr class='pp-divider' style='margin:.8rem 0'>", unsafe_allow_html=True)
 
     _LL = '<p class="col-label">📷 Detection Output</p>'
@@ -694,6 +775,12 @@ elif page == "demo":
             if st.session_state.last_analysis is None:
                 render_dashboard(_IDLE, ph=dash_ph)
 
+        associate_image_gps = st.checkbox(
+            "Manually associate the current GPS location with this image",
+            value=False,
+            help="This is opt-in and uses the location captured above; it is not automatic.",
+        )
+
         if uploaded and model:
             if st.session_state.get("last_img_name") != uploaded.name:
                 st.session_state.last_analysis   = None
@@ -708,7 +795,7 @@ elif page == "demo":
 
             with st.spinner("Running detection…"):
                 t0      = time.time()
-                results = model.predict(img, conf=confidence, verbose=False)
+                results = predict_frame(img, confidence)
                 elapsed = time.time() - t0
             fps_val = 1.0 / max(elapsed, 1e-4)
 
@@ -734,6 +821,45 @@ elif page == "demo":
             st.session_state.last_analysis = analysis
 
             play_alert(analysis.condition)
+
+            image_location = gps_location if associate_image_gps else None
+            image_event_key = (
+                f"{uploaded.name}:{uploaded.size}:{confidence}:"
+                f"{associate_image_gps}:{image_location.timestamp if image_location else ''}"
+            )
+            if st.session_state.last_img_event_key != image_event_key:
+                st.session_state.active_image_session_id = str(uuid4())
+                start_session(
+                    st.session_state.active_image_session_id,
+                    "Image",
+                    original_filename=uploaded.name,
+                )
+                if detections:
+                    record_pothole_events(
+                        detections, "Image", image_location,
+                        st.session_state.pothole_events,
+                        road_condition=analysis.condition,
+                        recommended_speed_kmh=analysis.speed_kmh,
+                        session_id=st.session_state.active_image_session_id,
+                        location_source="Manual" if image_location else "Unavailable",
+                        original_filename=uploaded.name,
+                        original_image_reference=uploaded.name,
+                        throttle=False,
+                    )
+                finalize_session(
+                    st.session_state.active_image_session_id,
+                    frame_count=1,
+                    road_condition=analysis.condition,
+                    risk_level={
+                        "Good": "low",
+                        "Moderate": "medium",
+                        "Poor": "high",
+                    }[analysis.condition],
+                    recommended_speed_kmh=analysis.speed_kmh,
+                )
+                st.session_state.last_img_event_key = image_event_key
+            elif not associate_image_gps:
+                st.session_state.last_img_event_key = None
 
         elif uploaded and model is None:
             frame_ph.markdown(
@@ -766,12 +892,22 @@ elif page == "demo":
                 render_dashboard(_IDLE, ph=dash_ph)
 
         if vid_up and model:
+            st.info(
+                "Uploaded video events are not GPS-tagged. A synchronized GPS "
+                "track is required for future frame-level location association."
+            )
             vid_key  = getattr(vid_up, "file_id", f"{vid_up.name}_{vid_up.size}")
             new_file = (st.session_state.get("last_vid_key") != vid_key)
             if new_file:
                 st.session_state.vid_bytes           = vid_up.read()
                 st.session_state.last_vid_key        = vid_key
                 st.session_state.last_vid_name       = vid_up.name
+                st.session_state.active_video_session_id = str(uuid4())
+                start_session(
+                    st.session_state.active_video_session_id,
+                    "Video",
+                    original_filename=vid_up.name,
+                )
                 st.session_state.last_analysis       = None
                 st.session_state.prev_condition      = None
                 st.session_state.vid_processed       = False
@@ -809,6 +945,7 @@ elif page == "demo":
 
                 acc = {"total": 0, "minor": 0, "moderate": 0, "severe": 0}
                 frames_with_potholes = 0
+                video_recent_events: list[dict] = []
                 worst_seen      = "Good"
                 worst_frame_idx = 0
                 frame_idx       = 0
@@ -829,7 +966,7 @@ elif page == "demo":
                         h, w  = frame.shape[:2]
 
                     t0      = time.time()
-                    results = model.predict(frame, conf=confidence, verbose=False)
+                    results = predict_frame(frame, confidence)
                     fps_val = 1.0 / max(time.time() - t0, 1e-4)
 
                     frame_dets     = yolo_boxes_to_detections(results[0].boxes, h, w)
@@ -858,6 +995,23 @@ elif page == "demo":
 
                     annotated = draw_boxes(frame, frame_analysis, fps_val, confidence)
 
+                    if frame_dets:
+                        video_events = record_pothole_events(
+                            frame_dets,
+                            "Video",
+                            None,
+                            video_recent_events,
+                            road_condition=frame_analysis.condition,
+                            recommended_speed_kmh=frame_analysis.speed_kmh,
+                            frame_number=frame_idx,
+                            original_filename=vid_up.name,
+                            video_timestamp_sec=frame_idx / max(vid_fps, 1.0),
+                            location_source="Unavailable",
+                            throttle=True,
+                            session_id=st.session_state.active_video_session_id,
+                        )
+                        st.session_state.pothole_events.extend(video_events)
+
                     frame_ph.image(annotated, channels="BGR", use_container_width=True)
                     perf_ph.markdown(
                         f'<div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap;">'
@@ -883,6 +1037,30 @@ elif page == "demo":
                 # not the current road state after stopping.
                 st.session_state.last_analysis = _IDLE
                 st.session_state.vid_processed = True
+
+                finalize_session(
+                    st.session_state.active_video_session_id,
+                    frame_count=frames_processed,
+                    road_condition=(
+                        "Poor" if worst_seen == "Poor"
+                        else "Moderate" if worst_seen == "Moderate"
+                        else "Good"
+                    ),
+                    risk_level={
+                        "Good": "low",
+                        "Moderate": "medium",
+                        "Poor": "high",
+                    }[
+                        "Poor" if worst_seen == "Poor"
+                        else "Moderate" if worst_seen == "Moderate"
+                        else "Good"
+                    ],
+                    recommended_speed_kmh=(
+                        20 if worst_seen == "Poor"
+                        else 40 if worst_seen == "Moderate"
+                        else 60
+                    ),
+                )
 
                 render_dashboard(_IDLE, ph=dash_ph)
 
@@ -919,7 +1097,14 @@ elif page == "demo":
         bc1, bc2, bc3 = st.columns([1, 1, 4])
         with bc1:
             if st.button("▶  Start Webcam", key="start_wc"):
-                st.session_state.run_webcam      = True
+                if st.session_state.get("gps_location") is None:
+                    st.warning(
+                        "GPS is unavailable or outside the accuracy limit. "
+                        "Webcam detection will continue without GPS-tagged events."
+                    )
+                else:
+                    st.info("Webcam events will be associated with the captured live GPS location.")
+                st.session_state.run_webcam = True
                 st.session_state.prev_condition       = None
                 st.session_state.last_analysis        = None
                 st.session_state.frame_summaries      = []
@@ -929,6 +1114,11 @@ elif page == "demo":
                 st.session_state.vid_worst_seen       = "Good"
                 st.session_state.vid_worst_frame      = 0
                 st.session_state.vid_duration_sec     = 0
+                st.session_state.active_webcam_session_id = str(uuid4())
+                start_session(
+                    st.session_state.active_webcam_session_id,
+                    "Webcam",
+                )
         with bc2:
             if st.button("⏹  Stop Webcam", key="stop_wc"):
                 st.session_state.run_webcam = False
@@ -974,11 +1164,26 @@ elif page == "demo":
                         h, w  = frame.shape[:2]
 
                     t0      = time.time()
-                    results = model.predict(frame, conf=confidence, verbose=False)
+                    results = predict_frame(frame, confidence)
                     fps_val = 1.0 / max(time.time() - t0, 1e-4)
 
                     frame_dets     = yolo_boxes_to_detections(results[0].boxes, h, w)
                     frame_analysis = run_analysis(frame_dets)
+                    record_pothole_events(
+                        frame_dets,
+                        "Webcam",
+                        st.session_state.get("gps_location"),
+                        st.session_state.pothole_events,
+                        road_condition=frame_analysis.condition,
+                        recommended_speed_kmh=frame_analysis.speed_kmh,
+                        frame_number=wc_frame_idx + 1,
+                        session_id=st.session_state.active_webcam_session_id,
+                        location_source=(
+                            "Live GPS"
+                            if st.session_state.get("gps_location")
+                            else "Unavailable"
+                        ),
+                    )
                     fs             = frame_analysis.summary
                     wc_frame_idx  += 1
                     wc_frames_processed += 1
@@ -1022,6 +1227,22 @@ elif page == "demo":
                 st.session_state.vid_duration_sec    = round(time.time() - wc_start_time)
                 st.session_state.vid_stopped_by_user = True
 
+                finalize_session(
+                    st.session_state.active_webcam_session_id,
+                    frame_count=wc_frames_processed,
+                    road_condition=wc_worst_seen,
+                    risk_level={
+                        "Good": "low",
+                        "Moderate": "medium",
+                        "Poor": "high",
+                    }[wc_worst_seen],
+                    recommended_speed_kmh={
+                        "Good": 60,
+                        "Moderate": 40,
+                        "Poor": 20,
+                    }[wc_worst_seen],
+                )
+
                 # Reset dashboard to idle on stop
                 st.session_state.last_analysis = _IDLE
                 render_dashboard(_IDLE, ph=dash_ph)
@@ -1032,7 +1253,122 @@ elif page == "demo":
                 and st.session_state.last_analysis is not None):
             render_dashboard(_IDLE, ph=dash_ph)
 
+    if st.session_state.pothole_events:
+        st.markdown("#### Session pothole events")
+        event_rows = [
+            {
+                key: value
+                for key, value in event.items()
+                if key != "_monotonic" and key != "bbox"
+            }
+            for event in st.session_state.pothole_events
+        ]
+        st.dataframe(event_rows, use_container_width=True, hide_index=True)
+
     st.markdown(FOOTER_HTML, unsafe_allow_html=True)
+
+
+# ╔══════════════════════════════════════════════════════════════════════════════╗
+#   PAGE ▸ GPS POTHOLE MAP
+# ╚══════════════════════════════════════════════════════════════════════════════╝
+elif page == "map":
+    st.markdown("""
+    <div style="text-align:center;padding:2.5rem 0 1.2rem;">
+      <div class="pp-badge">🗺️ GPS Intelligence</div>
+      <div style="font-family:'Exo 2',sans-serif;font-size:1.9rem;font-weight:900;color:#e67e22;margin:.5rem 0 .3rem;">GPS Pothole Map</div>
+      <p style="color:#c8c8c8;font-size:.86rem;margin:0;">Explore persisted, GPS-tagged pothole detection events.</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+    gps_records = list_gps_detections()
+    current_location = st.session_state.get("gps_location")
+
+    st.markdown("""
+    <div class="sev-legend" style="width:max-content;margin:.2rem 0 .9rem;">
+      <span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#22c55e;margin-right:5px"></span>Minor</span>
+      <span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#f59e0b;margin-right:5px"></span>Moderate</span>
+      <span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#ef4444;margin-right:5px"></span>Severe</span>
+      <span><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#3b82f6;margin-right:5px"></span>Current location</span>
+    </div>
+    """, unsafe_allow_html=True)
+
+    if not gps_records:
+        st.info(
+            "No GPS-tagged potholes have been saved yet. Run webcam detection "
+            "with valid GPS access to create map records."
+        )
+        if current_location is not None:
+            st.markdown("#### Current user location")
+            st.write(
+                f"{current_location.latitude:.6f}, {current_location.longitude:.6f} "
+                f"(accuracy ±{current_location.accuracy_m:.1f} m)"
+            )
+            render_map(build_map([], current_location))
+        st.markdown(FOOTER_HTML, unsafe_allow_html=True)
+    else:
+        record_dates = [record_date(record) for record in gps_records]
+        record_dates = [item for item in record_dates if item is not None]
+        if record_dates:
+            min_record_date = min(record_dates)
+            max_record_date = max(record_dates)
+        else:
+            min_record_date = max_record_date = date.today()
+
+        filter_col1, filter_col2, filter_col3 = st.columns([1.5, 1, 1])
+        with filter_col1:
+            selected_severities = st.multiselect(
+                "Severity",
+                list(SEVERITIES),
+                default=list(SEVERITIES),
+            )
+        with filter_col2:
+            start_date = st.date_input(
+                "From date",
+                value=min_record_date,
+                min_value=min_record_date,
+                max_value=max_record_date,
+            )
+        with filter_col3:
+            end_date = st.date_input(
+                "To date",
+                value=max_record_date,
+                min_value=min_record_date,
+                max_value=max_record_date,
+            )
+
+        if start_date is None or end_date is None:
+            st.error("Select both a start date and an end date.")
+            filtered_records = []
+        elif start_date > end_date:
+            st.error("The start date must be on or before the end date.")
+            filtered_records = []
+        else:
+            filtered_records = filter_detections(
+                gps_records, selected_severities, start_date, end_date
+            )
+
+        stats = severity_statistics(filtered_records)
+        (metric_col1, metric_col2, metric_col3,
+         metric_col4, metric_col5) = st.columns(5)
+        metric_col1.metric("Total GPS-tagged", len(gps_records))
+        metric_col2.metric("Shown by filters", len(filtered_records))
+        for column, severity in zip((metric_col3, metric_col4, metric_col5), SEVERITIES):
+            column.metric(f"{severity} potholes", stats[severity])
+
+        if current_location is not None:
+            st.caption(
+                f"Current user location: {current_location.latitude:.6f}, "
+                f"{current_location.longitude:.6f} "
+                f"(accuracy ±{current_location.accuracy_m:.1f} m)."
+            )
+        else:
+            st.caption("Current user location is unavailable in this browser session.")
+
+        if not filtered_records:
+            st.info("No saved GPS potholes match the selected severity and date filters.")
+        else:
+            render_map(build_map(filtered_records, current_location))
+        st.markdown(FOOTER_HTML, unsafe_allow_html=True)
 
 
 # ╔══════════════════════════════════════════════════════════════════════════════╗
@@ -1041,27 +1377,12 @@ elif page == "demo":
 elif page == "about":
     st.markdown("""
     <div style="text-align:center;padding:2.5rem 0 1.2rem;">
-      <div class="pp-badge">👤 The Team &amp; Project</div>
-      <div style="font-family:'Exo 2',sans-serif;font-size:1.9rem;font-weight:900;color:#e67e22;margin:.5rem 0 .3rem;">About Developer</div>
-      <p style="color:#c8c8c8;font-size:.86rem;margin:0;">The mind behind Pothole Prahari and the ideas that power it.</p>
-    </div>
-    <div class="dev-card">
-      <div class="dev-avatar">👨‍💻</div>
-      <div class="dev-name">Akash Kumar</div>
-      <div class="dev-role">Computer Engineer</div>
-      <div class="dev-college">B.E. Computer &nbsp;·&nbsp; D.A. Degree Engineering &amp; Technology &nbsp;·&nbsp; Batch 2022-26</div>
-      <div class="dev-links">
-        <a href="https://www.linkedin.com/in/imakash45/" class="dev-link">💼 LinkedIn</a>
-        <a href="#" class="dev-link">🐙 GitHub</a>
-        <a href="#" class="dev-link">📧 Email</a>
-        <a href="#" class="dev-link">🌐 Portfolio</a>
-      </div>
+      <div class="pp-badge">🚧 About the Project</div>
     </div>
     <hr class="pp-divider">
-    <div style="font-family:'Exo 2',sans-serif;font-size:1.25rem;font-weight:800;color:#e8e8e8;text-align:center;margin-bottom:1.4rem;">🚧 About the Project</div>
     <div class="info-card">
       <h3>🎯 Objective</h3>
-      <p>Pothole Prahari identifies potholes in real time and translates them into actionable driving insights—road condition awareness, safe speed guidance, and hazard warnings—reducing delayed reactions and improving road safety.</p>
+      <p>RoadGuard AI identifies potholes in real time and translates them into actionable driving insights—road condition awareness, safe speed guidance, and hazard warnings—reducing delayed reactions and improving road safety.</p>
     </div>
     <div class="info-card">
       <h3>❗ Real Problem Being Solved</h3>

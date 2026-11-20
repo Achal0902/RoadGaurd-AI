@@ -1,5 +1,5 @@
 """
-Pothole Prahari — Detection & Decision System
+RoadGuard AI — Detection & Decision System
 app/detection.py
 
 Converts raw YOLO pothole detections into:
