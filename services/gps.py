@@ -1,49 +1,125 @@
-"""Browser geolocation service for the Streamlit interface."""
+"""Browser geolocation and reverse-geocoded address service for the Streamlit interface."""
 
 from __future__ import annotations
 
-from pathlib import Path
+from dataclasses import replace
 import json
+from pathlib import Path
+import time
 
 import streamlit as st
 
+from services.geocoding import reverse_geocode
 from services.gps_validation import GpsLocation, validate_gps_coordinates
 
-_COMPONENT = st.components.v1.declare_component(
-    "pothole_prahari_gps",
-    path=str(Path(__file__).with_name("gps_component")),
+_COMPONENT_DIR = Path(__file__).with_name("gps_component")
+_COMPONENT = st.components.v2.component(
+    "roadguard_ai_gps",
+    html=(_COMPONENT_DIR / "index.html").read_text(encoding="utf-8"),
+    css=(_COMPONENT_DIR / "styles.css").read_text(encoding="utf-8"),
+    js=(_COMPONENT_DIR / "main.js").read_text(encoding="utf-8"),
 )
 
+_STATE_KEY = "gps_capture"
+_LAST_VIEW_KEY = "gps_capture_last_view"
 
-def capture_gps_location(max_accuracy_m: float = 50.0) -> GpsLocation | None:
-    """Request browser GPS and return a validated location for this session."""
-    raw = _COMPONENT(key="gps_capture", default=None)
-    if not raw:
+
+def _last_view() -> dict[str, object]:
+    saved = st.session_state.get(_LAST_VIEW_KEY) or {}
+    return {"coords": saved.get("coords"), "address": saved.get("address")}
+
+
+def _mount_component(data: dict[str, object]):
+    if data.get("status") in {"success", "address_unavailable"}:
+        st.session_state[_LAST_VIEW_KEY] = {
+            "coords": data.get("coords"),
+            "address": data.get("address"),
+        }
+    return _COMPONENT(
+        key=_STATE_KEY,
+        data={"render_id": time.monotonic_ns(), **data},
+        on_fix_change=lambda: None,
+        on_status_change=lambda: None,
+    )
+
+
+def capture_gps_location(
+    max_accuracy_m: float = 50.0, *, refresh_address: bool = False
+) -> GpsLocation | None:
+    """Request browser GPS, resolve its address, and return a validated location."""
+    component_state = st.session_state.get(_STATE_KEY) or {}
+    raw_fix = component_state.get("fix")
+    status_event = component_state.get("status")
+    status_at = status_event.get("sent_at_ms", 0) if isinstance(status_event, dict) else 0
+    fix_at = raw_fix.get("sent_at_ms", 0) if isinstance(raw_fix, dict) else 0
+    if (
+        isinstance(status_event, dict)
+        and status_event.get("status") in {"permission_denied", "error"}
+        and status_at >= fix_at
+    ):
+        _mount_component(
+            {
+                "status": status_event["status"],
+                "message": status_event.get("message"),
+                **_last_view(),
+            }
+        )
+        if status_event["status"] == "permission_denied":
+            st.error("Location permission denied.")
+        else:
+            st.error(status_event.get("message") or "Unable to determine browser location.")
+        return None
+
+    if not raw_fix:
+        _mount_component({"status": "idle", **_last_view()})
         st.caption("GPS status: not captured. Allow location access before webcam detection.")
         return None
+
     try:
-        if isinstance(raw, str):
-            raw = json.loads(raw)
+        if isinstance(raw_fix, str):
+            raw_fix = json.loads(raw_fix)
         location = validate_gps_coordinates(
-            raw["latitude"],
-            raw["longitude"],
-            raw["accuracy_m"],
-            raw["timestamp_ms"],
+            raw_fix["latitude"],
+            raw_fix["longitude"],
+            raw_fix["accuracy_m"],
+            raw_fix["timestamp_ms"],
         )
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        _mount_component(
+            {
+                "status": "error",
+                "message": f"GPS data could not be validated: {exc}",
+                **_last_view(),
+            }
+        )
         st.error(f"GPS data could not be validated: {exc}")
         return None
-    if location.accuracy_m > max_accuracy_m:
+
+    force = refresh_address or bool(raw_fix.get("refresh"))
+    with st.spinner("Fetching address…"):
+        address = reverse_geocode(location.latitude, location.longitude, force=force)
+    location = replace(location, address=address)
+    _mount_component(
+        {
+            "status": "success" if address is not None else "address_unavailable",
+            "coords": {
+                "latitude": location.latitude,
+                "longitude": location.longitude,
+                "accuracy_m": location.accuracy_m,
+                "timestamp": location.timestamp,
+            },
+            "address": address.to_dict() if address is not None else None,
+        }
+    )
+    if address is None:
+        st.warning("Unable to retrieve address.")
+    if location.accuracy_m is not None and location.accuracy_m > max_accuracy_m:
         st.warning(
             f"GPS accuracy is {location.accuracy_m:.1f} m, above the configured "
             f"maximum of {max_accuracy_m:.1f} m. Detection will continue without "
             "a GPS-tagged event."
         )
         return None
-    st.success(
-        f"GPS ready: {location.latitude:.6f}, {location.longitude:.6f} "
-        f"(±{location.accuracy_m:.1f} m)"
-    )
     return location
 
 

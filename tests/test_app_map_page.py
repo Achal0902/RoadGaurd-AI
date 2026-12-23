@@ -14,6 +14,8 @@ from streamlit.testing.v1 import AppTest
 from database.models import Base
 from services.gps import GpsLocation
 
+from auth_helpers import set_page, sign_in
+
 APP_PATH = Path(__file__).resolve().parents[1] / "app" / "app1.py"
 
 
@@ -69,7 +71,8 @@ def _event(
 
 def _map_app() -> AppTest:
     app = AppTest.from_file(str(APP_PATH), default_timeout=120)
-    app.query_params["page"] = "map"
+    set_page(app, "map")
+    sign_in(app)
     return app
 
 
@@ -96,12 +99,17 @@ def test_map_page_renders_records_stats_and_filters(isolated_database) -> None:
     app = _map_app()
     app.run()
     assert not app.exception
-    assert [(metric.label, metric.value) for metric in app.metric] == [
+    assert [(metric.label, metric.value) for metric in app.metric[:5]] == [
         ("Total GPS-tagged", "3"),
         ("Shown by filters", "3"),
         ("Minor potholes", "1"),
         ("Moderate potholes", "1"),
         ("Severe potholes", "1"),
+    ]
+    assert [(metric.label, metric.value) for metric in app.metric[5:]] == [
+        ("Low road risk", "0"),
+        ("Medium road risk", "3"),
+        ("High road risk", "0"),
     ]
     assert app.multiselect[0].value == ["Minor", "Moderate", "Severe"]
     assert app.date_input[0].value == date(2026, 1, 5)

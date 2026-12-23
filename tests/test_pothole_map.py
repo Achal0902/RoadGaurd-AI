@@ -8,6 +8,7 @@ from typing import Any
 
 import folium
 import pytest
+from folium.plugins import HeatMap, MarkerCluster
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -21,6 +22,7 @@ from services.pothole_map import (
     has_valid_coordinates,
     record_date,
     render_map,
+    road_risk_statistics,
     severity_statistics,
 )
 
@@ -203,6 +205,28 @@ def test_severity_statistics() -> None:
         _record("c", "Severe", "2026-01-01T10:00:00+00:00"),
     ]
     assert severity_statistics(records) == {"Minor": 2, "Moderate": 0, "Severe": 1}
+
+
+def test_accuracy_filter_and_risk_distribution() -> None:
+    records = [
+        _record("accurate", "Minor", "2026-01-01T10:00:00+00:00", gps_accuracy_m=5.0, risk_level="low"),
+        _record("inaccurate", "Severe", "2026-01-01T10:00:00+00:00", gps_accuracy_m=80.0, risk_level="high"),
+        _record("unknown", "Moderate", "2026-01-01T10:00:00+00:00", gps_accuracy_m=None, risk_level="medium"),
+    ]
+    filtered = filter_detections(records, list(SEVERITIES), None, None, max_gps_accuracy_m=50.0)
+    assert [record["detection_id"] for record in filtered] == ["accurate"]
+    assert road_risk_statistics(records) == {"low": 1, "medium": 1, "high": 1}
+
+
+def test_cluster_and_density_layers() -> None:
+    records = [
+        _record("a", "Minor", "2026-01-01T10:00:00+00:00"),
+        _record("b", "Severe", "2026-01-02T10:00:00+00:00"),
+    ]
+    pothole_map = build_map(records, clustered=True, show_heatmap=True)
+    children = list(pothole_map._children.values())
+    assert any(isinstance(child, MarkerCluster) for child in children)
+    assert any(isinstance(child, HeatMap) for child in children)
 
 
 def test_record_date() -> None:

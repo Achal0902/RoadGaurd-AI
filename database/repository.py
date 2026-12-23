@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from math import asin, cos, isfinite, radians, sin, sqrt
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import select
 
 from database.connection import database_session, initialize_database
 from database.models import DetectionSession, PotholeDetection
+from services.geocoding import deserialize_address_details, serialize_address_details
 from services.gps_validation import validate_gps_coordinates
 
 EARTH_RADIUS_METERS = 6_371_000.0
@@ -27,24 +29,30 @@ def _event_timestamp(value: str) -> datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
-def _validated_location(event: dict[str, Any]) -> tuple[float | None, float | None]:
+def _validated_location(
+    event: dict[str, Any],
+) -> tuple[float | None, float | None, datetime | None, bool]:
     latitude = event.get("latitude")
     longitude = event.get("longitude")
     accuracy = event.get("gps_accuracy_m")
     if latitude is None and longitude is None:
-        return None, None
-    if latitude is None or longitude is None or accuracy is None:
+        return None, None, None, False
+    if latitude is None or longitude is None:
         raise DatabaseValidationError(
-            "Latitude, longitude, and GPS accuracy must be provided together."
+            "Latitude and longitude must be provided together."
         )
-    timestamp = _event_timestamp(event.get("gps_timestamp") or event["timestamp"])
-    location = validate_gps_coordinates(
-        latitude,
-        longitude,
-        accuracy,
-        timestamp.timestamp() * 1000,
-    )
-    return location.latitude, location.longitude
+    raw_gps_timestamp = event.get("gps_timestamp")
+    timestamp = _event_timestamp(raw_gps_timestamp) if raw_gps_timestamp else None
+    if not -90 <= float(latitude) <= 90:
+        raise DatabaseValidationError("Latitude must be between -90 and 90 degrees.")
+    if not -180 <= float(longitude) <= 180:
+        raise DatabaseValidationError("Longitude must be between -180 and 180 degrees.")
+    if accuracy is not None:
+        accuracy_value = float(accuracy)
+        if not isfinite(accuracy_value) or accuracy_value < 0:
+            raise DatabaseValidationError("GPS accuracy cannot be negative.")
+    location_verified = bool(event.get("location_verified", False))
+    return float(latitude), float(longitude), timestamp, location_verified
 
 
 def risk_level_for_severity(severity: str) -> str:
@@ -59,7 +67,7 @@ def risk_level_for_severity(severity: str) -> str:
 def insert_detection(event: dict[str, Any]) -> PotholeDetection:
     """Insert one event; nearby records are never merged automatically."""
     initialize_database()
-    latitude, longitude = _validated_location(event)
+    latitude, longitude, gps_timestamp, location_verified = _validated_location(event)
     confidence = float(event["confidence"])
     if not isfinite(confidence) or not 0.0 <= confidence <= 1.0:
         raise DatabaseValidationError("Confidence must be between 0 and 1.")
@@ -72,6 +80,7 @@ def insert_detection(event: dict[str, Any]) -> PotholeDetection:
     else:
         bbox_values = (None, None, None, None)
     record = PotholeDetection(
+        detection_id=event.get("detection_id") or str(uuid4()),
         session_id=event.get("session_id"),
         latitude=latitude,
         longitude=longitude,
@@ -82,7 +91,9 @@ def insert_detection(event: dict[str, Any]) -> PotholeDetection:
         gps_accuracy_m=(
             float(event["gps_accuracy_m"]) if event.get("gps_accuracy_m") is not None else None
         ),
+        gps_timestamp=gps_timestamp,
         location_source=event["location_source"],
+        location_verified=location_verified,
         road_condition=event["road_condition"],
         risk_level=event["risk_level"],
         status=event.get("status", "new"),
@@ -97,6 +108,7 @@ def insert_detection(event: dict[str, Any]) -> PotholeDetection:
         original_filename=event.get("original_filename"),
         video_timestamp_sec=event.get("video_timestamp_sec"),
         recommended_speed_kmh=event.get("recommended_speed_kmh"),
+        address_details=serialize_address_details(event.get("address_details")),
         original_image_reference=event.get("original_image_reference"),
         annotated_image_reference=event.get("annotated_image_reference"),
         annotated_video_reference=event.get("annotated_video_reference"),
@@ -257,7 +269,9 @@ def _to_dict(record: PotholeDetection) -> dict[str, Any]:
         "timestamp": record.timestamp.isoformat(),
         "source_type": record.source_type,
         "gps_accuracy_m": record.gps_accuracy_m,
+        "gps_timestamp": record.gps_timestamp.isoformat() if record.gps_timestamp else None,
         "location_source": record.location_source,
+        "location_verified": record.location_verified,
         "road_condition": record.road_condition,
         "risk_level": record.risk_level,
         "status": record.status,
@@ -274,6 +288,7 @@ def _to_dict(record: PotholeDetection) -> dict[str, Any]:
         "original_filename": record.original_filename,
         "video_timestamp_sec": record.video_timestamp_sec,
         "recommended_speed_kmh": record.recommended_speed_kmh,
+        "address_details": deserialize_address_details(record.address_details),
         "original_image_reference": record.original_image_reference,
         "annotated_image_reference": record.annotated_image_reference,
         "annotated_video_reference": record.annotated_video_reference,
@@ -310,6 +325,71 @@ def list_gps_detections(limit: int = 10000) -> list[dict[str, Any]]:
             .limit(limit)
         ).all()
     return [_to_dict(record) for record in records]
+
+
+def get_detection(detection_id: str) -> dict[str, Any] | None:
+    """Retrieve one detection record by its unique ID."""
+    if not detection_id:
+        return None
+    initialize_database()
+    with database_session() as db:
+        record = db.get(PotholeDetection, detection_id)
+        return _to_dict(record) if record else None
+
+
+def filter_detection_history(
+    *,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    severities: list[str] | tuple[str, ...] | None = None,
+    source_types: list[str] | tuple[str, ...] | None = None,
+    session_id: str | None = None,
+    gps_available: bool | None = None,
+    detection_id: str | None = None,
+    limit: int = 10000,
+) -> list[dict[str, Any]]:
+    """Retrieve persisted detection history using read-only SQL filters."""
+    if limit < 1:
+        raise ValueError("limit must be positive")
+    initialize_database()
+    statement = select(PotholeDetection)
+
+    if start_date is not None:
+        statement = statement.where(
+            PotholeDetection.timestamp >= datetime.combine(
+                start_date, time.min, tzinfo=timezone.utc
+            )
+        )
+    if end_date is not None:
+        statement = statement.where(
+            PotholeDetection.timestamp <= datetime.combine(
+                end_date, time.max, tzinfo=timezone.utc
+            )
+        )
+    if severities:
+        statement = statement.where(PotholeDetection.severity.in_(severities))
+    if source_types:
+        statement = statement.where(PotholeDetection.source_type.in_(source_types))
+    if session_id:
+        statement = statement.where(PotholeDetection.session_id == session_id)
+    if gps_available is True:
+        statement = statement.where(
+            PotholeDetection.latitude.is_not(None),
+            PotholeDetection.longitude.is_not(None),
+        )
+    if gps_available is False:
+        statement = statement.where(
+            PotholeDetection.latitude.is_(None)
+        )
+    if detection_id:
+        statement = statement.where(
+            PotholeDetection.detection_id.contains(detection_id.strip())
+        )
+
+    statement = statement.order_by(PotholeDetection.timestamp.desc()).limit(limit)
+    with database_session() as db:
+        records = db.scalars(statement).all()
+        return [_to_dict(record) for record in records]
 
 
 def haversine_distance_m(

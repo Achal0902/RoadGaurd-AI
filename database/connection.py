@@ -27,7 +27,7 @@ def database_url() -> str:
 def create_database_engine():
     """Create an SQLite-compatible SQLAlchemy engine."""
     url = database_url()
-    options = {"connect_args": {"check_same_thread": False}} if url.startswith("sqlite") else {}
+    options = {"connect_args": {"check_same_thread": False, "timeout": 30}} if url.startswith("sqlite") else {}
     return create_engine(url, future=True, **options)
 
 
@@ -48,37 +48,83 @@ def initialize_database() -> None:
         return
 
     inspector = inspect(engine)
-    existing_columns = {
-        column["name"] for column in inspector.get_columns("pothole_detections")
+    table_additions = {
+        "pothole_detections": {
+            "session_id": "VARCHAR(36)",
+            "object_class": "VARCHAR(50)",
+            "bbox_x1": "FLOAT",
+            "bbox_y1": "FLOAT",
+            "bbox_x2": "FLOAT",
+            "bbox_y2": "FLOAT",
+            "frame_number": "INTEGER",
+            "image_width": "INTEGER",
+            "image_height": "INTEGER",
+            "original_filename": "VARCHAR(255)",
+            "video_timestamp_sec": "FLOAT",
+            "recommended_speed_kmh": "INTEGER",
+            "original_image_reference": "VARCHAR(500)",
+            "annotated_image_reference": "VARCHAR(500)",
+            "annotated_video_reference": "VARCHAR(500)",
+            "gps_timestamp": "DATETIME",
+            "location_verified": "BOOLEAN NOT NULL DEFAULT 0",
+            "address_details": "TEXT",
+        },
+        "complaints": {
+            "original_evidence_path": "VARCHAR(500)",
+            "reviewed_by": "INTEGER",
+            "reviewed_at": "DATETIME",
+            "rejection_reason": "TEXT",
+            "internal_remarks": "TEXT",
+            "public_status_update": "TEXT",
+            "priority_score": "INTEGER",
+            "priority_breakdown": "TEXT",
+            "reported_pothole_count": "INTEGER DEFAULT 1",
+            "similar_verified_reports": "INTEGER DEFAULT 0",
+            "source_report_id": "VARCHAR(36)",
+            "supporting_report_ids": "TEXT DEFAULT '[]'",
+            "address_details": "TEXT",
+        },
+        "notifications": {
+            "event_key": "VARCHAR(100)",
+            "complaint_title": "VARCHAR(255)",
+            "severity": "VARCHAR(20)",
+            "priority": "VARCHAR(20)",
+            "location": "VARCHAR(255)",
+            "submitted_at": "DATETIME",
+        },
+        "pothole_reports": {
+            "user_id": "INTEGER",
+            "canonical_report_id": "VARCHAR(36)",
+            "address_details": "TEXT",
+            "merged_at": "DATETIME",
+            "merged_by": "VARCHAR(100)",
+        },
+        "audit_logs": {
+            "report_id": "VARCHAR(36)",
+        },
     }
-    additions = {
-        "session_id": "VARCHAR(36)",
-        "object_class": "VARCHAR(50)",
-        "bbox_x1": "FLOAT",
-        "bbox_y1": "FLOAT",
-        "bbox_x2": "FLOAT",
-        "bbox_y2": "FLOAT",
-        "frame_number": "INTEGER",
-        "image_width": "INTEGER",
-        "image_height": "INTEGER",
-        "original_filename": "VARCHAR(255)",
-        "video_timestamp_sec": "FLOAT",
-        "recommended_speed_kmh": "INTEGER",
-        "original_image_reference": "VARCHAR(500)",
-        "annotated_image_reference": "VARCHAR(500)",
-        "annotated_video_reference": "VARCHAR(500)",
-    }
-    missing = {
-        name: sql_type
-        for name, sql_type in additions.items()
-        if name not in existing_columns
-    }
-    if not missing:
-        return
     with engine.begin() as connection:
-        for name, sql_type in missing.items():
+        for table, additions in table_additions.items():
+            existing_columns = {
+                column["name"] for column in inspector.get_columns(table)
+            }
+            missing = {
+                name: sql_type
+                for name, sql_type in additions.items()
+                if name not in existing_columns
+            }
+            for name, sql_type in missing.items():
+                connection.execute(
+                    text(f'ALTER TABLE {table} ADD COLUMN "{name}" {sql_type}')
+                )
+        indexes = {
+            "ix_pothole_reports_canonical": ("pothole_reports", "canonical_report_id"),
+            "ix_complaints_source_report": ("complaints", "source_report_id"),
+            "ix_audit_logs_report": ("audit_logs", "report_id"),
+        }
+        for index_name, (table, column) in indexes.items():
             connection.execute(
-                text(f'ALTER TABLE pothole_detections ADD COLUMN "{name}" {sql_type}')
+                text(f"CREATE INDEX IF NOT EXISTS {index_name} ON {table} ({column})")
             )
 
 

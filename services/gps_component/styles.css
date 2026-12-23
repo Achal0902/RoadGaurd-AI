@@ -1,0 +1,42 @@
+[hidden] { display: none !important; }
+.rg-gps-card {
+  background: var(--st-secondary-background-color, #111E30);
+  color: var(--st-text-color, #F8FAFC);
+  border: 1px solid var(--st-border-color, rgba(148, 163, 184, .14));
+  border-radius: var(--st-base-radius, 12px);
+  padding: 14px 16px;
+}
+.rg-gps-title { color: #2DD4BF; font-size: .92rem; font-weight: 700; margin-bottom: 6px; }
+.rg-gps-note { color: var(--st-muted-color, #94A3B8); font-size: .74rem; line-height: 1.45; margin-bottom: 10px; }
+.rg-gps-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.rg-gps-status { font-size: .8rem; margin: 8px 0; font-weight: 600; }
+.rg-gps-values, .rg-gps-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }
+.rg-gps-address { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--st-border-color, rgba(148, 163, 184, .14)); }
+.rg-gps-address-title { font-size: .82rem; font-weight: 700; color: #2DD4BF; margin-bottom: 6px; }
+.rg-gps-full { font-size: .8rem; line-height: 1.45; margin-bottom: 8px; word-break: break-word; }
+.rg-gps-full-label { font-weight: 700; color: var(--st-text-color, #E2E8F0); }
+.rg-gps-value, .rg-gps-field {
+  background: var(--st-background-color, #0D1728);
+  border-radius: 8px;
+  padding: 8px;
+}
+.rg-gps-label { color: var(--st-muted-color, #94A3B8); font-size: .62rem; text-transform: uppercase; letter-spacing: .6px; }
+.rg-gps-number, .rg-gps-text { color: var(--st-text-color, #E2E8F0); font-size: .78rem; margin-top: 4px; word-break: break-word; }
+.rg-gps-number { font-family: monospace; }
+button {
+  background: var(--st-primary-color, #14B8A6);
+  border: 0;
+  border-radius: 7px;
+  color: var(--st-background-color, #04121B);
+  cursor: pointer;
+  font-weight: 700;
+  padding: 8px 13px;
+}
+button:disabled { cursor: wait; opacity: .6; }
+#rg-gps-watch { background: #0D9488; color: #ECFEFF; }
+#rg-gps-refresh {
+  background: transparent;
+  color: var(--st-primary-color, #5EEAD4);
+  border: 1px solid var(--st-primary-color, rgba(94, 234, 212, .35));
+}
+@media (max-width: 700px) { .rg-gps-values, .rg-gps-grid { grid-template-columns: repeat(2, 1fr); } }

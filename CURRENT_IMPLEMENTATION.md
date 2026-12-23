@@ -1,5 +1,13 @@
 # Current Implementation Status
 
+> Historical baseline: the implementation details below describe an earlier
+> project snapshot and predate the later database, GPS, history, map, routing,
+> and FastAPI work. The current feature guide is in `README.md`. Phase 9 adds a
+> separate `pothole_reports` table and Streamlit Reports page for Pending,
+> Verified, and Resolved community submissions, with optional image/GPS,
+> configurable duplicate candidates, authorized review, CSV history, and
+> verified-report analytics. Public reports are not AI detections.
+
 ## 1. Project Overview
 
 This project is a Streamlit-based pothole detection prototype branded as

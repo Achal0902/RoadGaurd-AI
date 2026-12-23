@@ -17,6 +17,7 @@ class PotholeEvent:
     source_type: str
     gps_accuracy_m: float | None
     location_source: str
+    location_verified: bool
     latitude: float | None
     longitude: float | None
     bbox: tuple[float, float, float, float]
@@ -37,6 +38,7 @@ class PotholeEvent:
     original_image_reference: str | None
     annotated_image_reference: str | None
     annotated_video_reference: str | None
+    address_details: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)

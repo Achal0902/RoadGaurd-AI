@@ -9,6 +9,7 @@ from numbers import Real
 from typing import Any
 
 import folium
+from folium.plugins import HeatMap, MarkerCluster
 from streamlit_folium import st_folium
 
 
@@ -58,6 +59,7 @@ def filter_detections(
     severities: list[str] | tuple[str, ...],
     start_date: date | None,
     end_date: date | None,
+    max_gps_accuracy_m: float | None = None,
 ) -> list[dict[str, Any]]:
     """Return only GPS-valid records matching the selected filters."""
     start = datetime.combine(start_date, time.min, tzinfo=timezone.utc) if start_date else None
@@ -75,6 +77,15 @@ def filter_detections(
             continue
         if end and timestamp > end:
             continue
+        if max_gps_accuracy_m is not None:
+            accuracy = record.get("gps_accuracy_m")
+            if (
+                isinstance(accuracy, bool)
+                or not isinstance(accuracy, Real)
+                or not isfinite(float(accuracy))
+                or float(accuracy) > max_gps_accuracy_m
+            ):
+                continue
         filtered.append(record)
     return filtered
 
@@ -88,6 +99,12 @@ def record_date(record: dict[str, Any]) -> date | None:
 def severity_statistics(records: list[dict[str, Any]]) -> dict[str, int]:
     """Count filtered records by severity."""
     return {severity: sum(r.get("severity") == severity for r in records) for severity in SEVERITIES}
+
+
+def road_risk_statistics(records: list[dict[str, Any]]) -> dict[str, int]:
+    """Count filtered records by persisted low/medium/high road risk."""
+    names = ("low", "medium", "high")
+    return {name: sum(str(r.get("risk_level", "")).lower() == name for r in records) for name in names}
 
 
 def _format_number(value: Any, spec: str) -> str:
@@ -121,6 +138,9 @@ def _popup_html(record: dict[str, Any]) -> str:
 def build_map(
     records: list[dict[str, Any]],
     current_location: Any | None = None,
+    *,
+    clustered: bool = False,
+    show_heatmap: bool = False,
 ) -> folium.Map:
     """Create a map with pothole markers and a separate current-location marker."""
     mappable = [record for record in records if has_valid_coordinates(record)]
@@ -149,6 +169,22 @@ def build_map(
         tiles="OpenStreetMap",
     )
 
+    marker_container = pothole_map
+    if clustered:
+        marker_container = MarkerCluster(
+            name="Pothole clusters",
+            show=True,
+        ).add_to(pothole_map)
+
+    if show_heatmap:
+        HeatMap(
+            [(float(r["latitude"]), float(r["longitude"])) for r in mappable],
+            name="Pothole density",
+            radius=18,
+            blur=12,
+            max_zoom=13,
+        ).add_to(pothole_map)
+
     for record in mappable:
         severity = record.get("severity")
         color = SEVERITY_COLORS.get(severity, "gray")
@@ -157,7 +193,7 @@ def build_map(
             popup=folium.Popup(_popup_html(record), max_width=360),
             tooltip=f"{severity} pothole",
             icon=folium.Icon(color=color, icon="warning-sign", prefix="glyphicon"),
-        ).add_to(pothole_map)
+        ).add_to(marker_container)
 
     if location_point is not None:
         accuracy = _format_number(getattr(current_location, "accuracy_m", None), ".1f")

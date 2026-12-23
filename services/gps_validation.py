@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from math import isfinite
 from numbers import Real
 
+from services.geocoding import AddressDetails
+
 
 @dataclass(frozen=True)
 class GpsLocation:
@@ -14,8 +16,9 @@ class GpsLocation:
 
     latitude: float
     longitude: float
-    accuracy_m: float
-    timestamp: str
+    accuracy_m: float | None
+    timestamp: str | None
+    address: AddressDetails | None = None
 
 
 def validate_gps_coordinates(
